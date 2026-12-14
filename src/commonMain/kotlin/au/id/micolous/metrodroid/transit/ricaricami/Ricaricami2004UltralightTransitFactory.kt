@@ -61,8 +61,10 @@ import au.id.micolous.metrodroid.util.NumberUtils
  * - Validation log, two alternating slots:
  *   - Slot A: page 6 = MAC, pages 24-26 = event
  *   - Slot B: page 7 = MAC, pages 30-32 = event
- * - 29:     [00000000/00000001] toggles at every slot-A write (state, not a counter)
- * - 35:     [00000001] on single tickets, [00000000] on the carnet
+ * - 29:     state byte: 0 after purchase/recharge, 1 after the next slot-A write
+ *           (not a counter; correlates with the log/contract alternation below)
+ * - 35:     state byte, not a ticket-type flag: flips on some recharges and on
+ *           the first scan after a recharge (observed on Tickets 9 and 10)
  * - 36:     dynamic configuration, CHK byte = 0xBD (observed on every ATM card)
  * - 37:     configuration 000000FF: AUTH0 (first byte) is 0x00 here, so user memory is
  *           publicly readable. The 0xFF is the last byte of the page, not AUTH0.
@@ -82,12 +84,28 @@ import au.id.micolous.metrodroid.util.NumberUtils
  *     again (after a previous exit), 0xA1/A2 = tap-in/out (Trenord), 0xA6 = extra
  *     scan at a Trenord train reader.
  *   - byte 3 station code (ATM in 0x3x, Trenord in 0x5x); see [STATIONS].
- * - Info page (26 / 32): [kind][reader-dependent bytes][0x5C/0x9C/0x7C..][0x40].
- *   Middle bytes vary per reader bank; not decoded.
+ * - Info page (26 / 32): byte 0 = (reader-bank code << 5) | 0x11, where the
+ *   bank code plus the station code identifies the station (see [STATION_BANKS]);
+ *   bytes 1-2 = journey-start minutes-of-day in 11 bits ((byte1 << 3) |
+ *   (byte2 >> 5)), with byte 2 low bits fixed 0x1C; byte 3 = 0x40 | one
+ *   unresolved flag bit.
  *
  * The two slots alternate: slot A holds the newest tap-in, slot B the newest tap-out,
  * but after an odd number of validations slot A is newer than slot B. The list is
  * therefore ordered by decoded time (see [orderTaps]) rather than by slot.
+ *
+ * Recharges alternate between two contract areas: one writes pages 8/10-14 and
+ * clears or mirrors the last validation into slot A, the next writes page 9 and
+ * pages 19-21 and rewrites or clears slot B (the carnet x10 recharge writes the
+ * 17-21 area but clears slot A). At a recharge the last validation can be mirrored
+ * into the other slot with an incremented state code, so both slots may then hold
+ * the same event; [dedupTaps] collapses such duplicates. The third word of each
+ * contract slot carries a sequence byte (first byte of pages 12/19): every
+ * recharge write advances the global sequence by 0x10 (mod 256) and stores it in
+ * the area it writes, so the area whose sequence is exactly 0x10 ahead (mod 256)
+ * is the most recently written ("active") contract, see
+ * [contractDescriptor]. The fourth word is not a static tariff id either: its
+ * third byte steps EC02 -> FC02 -> 0C02 across successive recharges.
  *
  * The contract pages and the counter increments per tap are shown as raw values until
  * their exact semantics are pinned down.
@@ -106,7 +124,10 @@ data class Ricaricami2004UltralightTransitData(
         private val mTariffName: String? = null,
         private val mTaps: List<Ricaricami2004Tap> = emptyList(),
         private val mLogA: ImmutableByteArray? = null,
-        private val mLogB: ImmutableByteArray? = null) : SerialOnlyTransitData() {
+        private val mLogB: ImmutableByteArray? = null,
+        private val mHasUnknownStations: Boolean = false) : SerialOnlyTransitData() {
+
+    override val hasUnknownStations get() = mHasUnknownStations
 
     override val serialNumber get() = mSerial
 
@@ -200,6 +221,14 @@ object Ricaricami2004UltralightTransitFactory : UltralightCardTransitFactory {
     /**
      * Station codes from byte 3 of the event pages (raw observations mined from the
      * dataset extendable here). ATM gates use codes 0x30-0x3F, Trenord gates 0x50+.
+     *
+     * Three stations share these codes with a neighbour on the same line
+     * (San Babila also 0x33, Garibaldi also 0x36, Loreto also 0x3A, each
+     * observed once). The reader-bank code in the top 3 bits of info page
+     * byte 0 separates them (see [STATION_BANKS]): the (code, bank) pair maps
+     * to the spreadsheet station on all 75 scan events. The bank assignments
+     * for the three single-observation stations are provisional until a
+     * targeted dump at those gates confirms them.
      */
     private val STATIONS = mapOf(
             0x32 to "Rho Fiera (ATM)",
@@ -211,6 +240,21 @@ object Ricaricami2004UltralightTransitFactory : UltralightCardTransitFactory {
             0x52 to "Rho Fiera (Trenord)")
 
     /**
+     * (station code, reader-bank code) -> station, for the stations whose
+     * event-page code collides with a neighbour. Bank = top 3 bits of info
+     * page byte 0. Observed assignments on the full dataset, for reference:
+     * Rho ATM (0x32,5), Lima (0x33,7), San Babila (0x33,6), Rondò (0x34,4),
+     * Piola (0x36,1), Garibaldi (0x36,3), Lambrate (0x3A,2), Loreto (0x3A,0),
+     * Porta Venezia Trenord (0x51,4), Rho Trenord (0x52,7). Only the
+     * colliding entries need a map entry; the rest fall back to [STATIONS].
+     * The three colliding entries rest on one observation each.
+     */
+    private val STATION_BANKS = mapOf(
+            (0x33 to 6) to "San Babila",
+            (0x36 to 3) to "Garibaldi",
+            (0x3A to 0) to "Loreto")
+
+    /**
      * Contract descriptor (fourth word of the active contract slot) to a human-readable
      * ticket name. Every observed value is listed; unknown codes are shown as raw hex
      * instead of being guessed.
@@ -220,7 +264,11 @@ object Ricaricami2004UltralightTransitFactory : UltralightCardTransitFactory {
      */
     private val TARIFFS = mapOf(
             0xF923EC02.toInt() to "Ordinario Mi1-Mi3 90 min",
-            0xF9526C02.toInt() to "Carnet 10 corse (Mi1-Mi3)")
+            0xF9526C02.toInt() to "Carnet 10 corse (Mi1-Mi3)",
+            // Same carnet product in the slot-1 area after the x10 recharge
+            // (Ticket 10): the descriptor differs from slot 2 by one sequence
+            // step (0x5C vs 0x6C in the third byte).
+            0xF9525C02.toInt() to "Carnet 10 corse (Mi1-Mi3)")
 
     private val CARD_INFO = CardInfo(
             name = NAME,
@@ -255,6 +303,9 @@ object Ricaricami2004UltralightTransitFactory : UltralightCardTransitFactory {
         val counters = card.counters
         val counter0 = counters.getOrNull(0)
         val descriptor = contractDescriptor(card)
+        val taps = orderTaps(dedupTaps(listOfNotNull(
+                parseTap(card, 24),
+                parseTap(card, 30))))
         return Ricaricami2004UltralightTransitData(
                 mSerial = getSerial(card),
                 mRides = ridesOf(counter0),
@@ -266,11 +317,14 @@ object Ricaricami2004UltralightTransitFactory : UltralightCardTransitFactory {
                 mContract1 = readIfPresent(card, 17, 5),
                 mContractDesc = descriptor,
                 mTariffName = descriptor?.let { TARIFFS[it] },
-                mTaps = orderTaps(listOfNotNull(
-                        parseTap(card, 24),
-                        parseTap(card, 30))),
+                mTaps = taps,
                 mLogA = readValidationSlot(card, 6, 24),
-                mLogB = readValidationSlot(card, 7, 30))
+                mLogB = readValidationSlot(card, 7, 30),
+                mHasUnknownStations = taps.any { tap ->
+                    val code = tap.stationCode
+                    code != null && code !in STATIONS &&
+                            (code to tap.stationBank) !in STATION_BANKS
+                })
     }
 
     /**
@@ -302,7 +356,7 @@ object Ricaricami2004UltralightTransitFactory : UltralightCardTransitFactory {
                 val wInfo = card.getPage(tStart + 2).data
                 if (wTimestamp.isAllZero() || wEvent.isAllZero()) null
                 else Ricaricami2004Tap.parse(if (tStart == 24) "A" else "B",
-                        wTimestamp, wEvent, wInfo, STATIONS)
+                        wTimestamp, wEvent, wInfo, STATIONS, STATION_BANKS)
             } catch (e: IndexOutOfBoundsException) {
                 null
             } catch (e: UnauthorizedException) {
@@ -322,16 +376,39 @@ object Ricaricami2004UltralightTransitFactory : UltralightCardTransitFactory {
             }
 
     /**
-     * Fourth word of the active contract slot: it is identical on every single ticket
-     * (0xF923EC02) and differs on the carnet recharge slot (0xF9526C02), so it is
-     * exposed as an undecoded descriptor. The contract header is validated first so a
-     * blank or unrelated slot is not reported.
+     * Fourth word of the active contract slot, exposed as an undecoded descriptor.
+     * The contract header is validated first so a blank or unrelated slot is not
+     * reported.
+     *
+     * Recharges alternate between the two areas, so "active" cannot mean "slot 2
+     * if present": after a recharge into slot 1 that would report the stale slot-2
+     * descriptor. The third word of each slot (first byte at offset 8: pages 19
+     * and 12) carries a sequence byte that advances by exactly 0x10 (mod 256) at
+     * every recharge write, globally across both areas. The area whose sequence
+     * is 0x10 ahead of the other's is therefore the most recently written one.
+     * This reproduces the last-written area on every recharge of the 92-snapshot
+     * corpus except the carnet x10 recharge (Ticket 10), where the sequence jump
+     * is not a single step; there we fall back to slot 2, whose descriptor at
+     * least names the same carnet product.
      */
     private fun contractDescriptor(card: UltralightCard): Int? {
-        val slot2 = contractAt(card, 10)
-        if (slot2 != null) return slot2.byteArrayToInt(12, 4)
         val slot1 = contractAt(card, 17)
-        return slot1?.byteArrayToInt(12, 4)
+        val slot2 = contractAt(card, 10)
+        fun descriptorOf(slot: ImmutableByteArray) = slot.byteArrayToInt(12, 4)
+        return when {
+            slot1 != null && slot2 != null -> {
+                val seq1 = slot1[8].toInt() and 0xFF
+                val seq2 = slot2[8].toInt() and 0xFF
+                when {
+                    (seq1 - seq2) and 0xFF == 0x10 -> descriptorOf(slot1)
+                    (seq2 - seq1) and 0xFF == 0x10 -> descriptorOf(slot2)
+                    else -> descriptorOf(slot2)
+                }
+            }
+            slot2 != null -> descriptorOf(slot2)
+            slot1 != null -> descriptorOf(slot1)
+            else -> null
+        }
     }
 
     /** Returns the 20 bytes of a contract slot when its header matches, else null. */
@@ -363,6 +440,37 @@ object Ricaricami2004UltralightTransitFactory : UltralightCardTransitFactory {
         null
     } catch (e: UnauthorizedException) {
         null
+    }
+
+    /**
+     * A recharge can mirror the last validation into the other slot (with the
+     * state code incremented), leaving both slots holding the same event: e.g.
+     * Ticket 2 after its first recharge and Ticket 9 after the x2 recharge.
+     * Collapse taps that agree on decoded time, kind, station and reader into
+     * one, keeping the copy with the lower state code (the original write).
+     * Taps whose time could not be decoded are never collapsed: they cannot be
+     * shown to be the same event. A genuine double-tap at the same gate within
+     * the same minute would also collapse; that is preferable to showing the
+     * mirrored recharge copy twice.
+     */
+    internal fun dedupTaps(taps: List<Ricaricami2004Tap>): List<Ricaricami2004Tap> {
+        val out = mutableListOf<Ricaricami2004Tap>()
+        for (tap in taps) {
+            val existingIdx = out.indexOfFirst { existing ->
+                tap.timeMinutes != null &&
+                        existing.timeMinutes == tap.timeMinutes &&
+                        existing.kindCode == tap.kindCode &&
+                        existing.stationCode == tap.stationCode &&
+                        existing.reader == tap.reader
+            }
+            if (existingIdx < 0) {
+                out += tap
+            } else if ((tap.stateCode ?: Int.MAX_VALUE) <
+                    (out[existingIdx].stateCode ?: Int.MAX_VALUE)) {
+                out[existingIdx] = tap
+            }
+        }
+        return out
     }
 
     /**

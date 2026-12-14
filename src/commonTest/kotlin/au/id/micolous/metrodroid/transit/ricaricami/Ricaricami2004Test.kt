@@ -307,4 +307,60 @@ class Ricaricami2004Test {
         val card = UltralightCard(cardModel = "MF0UL21", pages = pages)
         assertFalse(Ricaricami2004UltralightTransitFactory.check(card))
     }
+
+    private fun tap(slot: String, stateCode: Int?, timeMinutes: Int? = 1133) =
+            Ricaricami2004Tap(
+                    slot = slot,
+                    timeMinutes = timeMinutes,
+                    stateCode = stateCode,
+                    stationCode = 0x34,
+                    reader = 0x04,
+                    kindCode = 0x62,
+                    timestampWord = ImmutableByteArray.fromHex("FE71B404"),
+                    eventWord = ImmutableByteArray.fromHex("62582034"),
+                    infoWord = ImmutableByteArray.fromHex("81835C40"),
+                    stationNames = emptyMap())
+
+    @Test
+    fun testDedupKeepsOriginalCopy() {
+        // After a recharge both slots can hold the same validation, the mirrored
+        // copy with an incremented state code (Ticket 2 first recharge). The
+        // original write (lower state code) is the one to keep.
+        val mirrored = tap("A", 3)
+        val original = tap("B", 2)
+        val deduped = Ricaricami2004UltralightTransitFactory.dedupTaps(listOf(mirrored, original))
+        assertEquals(1, deduped.size)
+        assertEquals("B", deduped[0].slot)
+    }
+
+    @Test
+    fun testDedupKeepsDistinctAndUndecodableTaps() {
+        val a = tap("A", 2)
+        val b = tap("B", null, timeMinutes = null)
+        val c = tap("B", null, timeMinutes = null)
+        assertEquals(3, Ricaricami2004UltralightTransitFactory.dedupTaps(listOf(a, b, c)).size)
+    }
+
+    @Test
+    fun testInfoBankAndJourneyStart() {
+        // Ticket 9 after the San Babila tap-out: station code 0x33 is Lima's
+        // code, but the info page bank code 6 identifies San Babila. Both taps
+        // carry journey-start 19:12 (1152) in the info page.
+        val card = cardOf("""
+04AFE8CB 02E31B90 6A480000 00000000 86080000 00000000 E5101648 7E871B99
+A402755C FE737602 38071203 E5D7E13B FD6103D3 FA240C02 37602000 00000000
+00000000 38071203 E5D7E13C 0D6103D3 F9A3FC02 2B7E2000 00000000 00000000
+FE720004 61582034 81901C40 00000000 00000000 00000001 FE724C04 62582033
+C1901C40 00000000 00000000 00000001 000000BD 000000FF 00050000 00000000
+00000000
+        """, counters = listOf(393214, 0, 8192))
+
+        val data = Ricaricami2004UltralightTransitFactory.parseTransitData(card)
+        assertEquals(2, data.taps.size)
+        assertTrue(data.taps[1].displayText.contains("San Babila"), data.taps[1].displayText)
+        assertEquals(6, data.taps[1].stationBank)
+        assertEquals(1152, data.taps[0].journeyStartMinutes)
+        assertEquals(1152, data.taps[1].journeyStartMinutes)
+        assertFalse(data.hasUnknownStations)
+    }
 }
