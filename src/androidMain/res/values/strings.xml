@@ -2635,7 +2635,7 @@
     <string name="ricaricami2004_taps">Recent validations</string>
     <string name="ricaricami2004_tap_in">Tap-in</string>
     <string name="ricaricami2004_tap_out">Tap-out</string>
-    <string name="ricaricami2004_tap_reentry">Tap-in (again)</string>
+    <string name="ricaricami2004_tap_reentry">Tap-in (re-entry, same ride)</string>
     <string name="ricaricami2004_tap_in_train">Tap-in (Trenord)</string>
     <string name="ricaricami2004_tap_out_train">Tap-out (Trenord)</string>
     <string name="ricaricami2004_tap_scan_train">Scan (Trenord)</string>
