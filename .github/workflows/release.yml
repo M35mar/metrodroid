@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - 'v*' # Si attiva solo quando crei un tag che inizia con 'v' (es. v1.0.0)
+  workflow_dispatch: # avvio manuale per diagnostica (nessuna release se non da tag)
 
 jobs:
   build:
@@ -38,6 +39,14 @@ jobs:
       with:
         distribution: 'zulu'
         java-version: '17' # Cambia in 11 o 21 se il progetto richiede versioni diverse
+
+    - name: Genera keystore se assente e mostra impronta
+      run: |
+        mkdir -p $HOME/.android
+        if [ ! -s $HOME/.android/debug.keystore ]; then
+          keytool -genkeypair -v -keystore $HOME/.android/debug.keystore -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+        fi
+        keytool -list -v -keystore $HOME/.android/debug.keystore -storepass android -alias androiddebugkey | grep -i "SHA256:"
 
     - name: Configura Gradle
       uses: gradle/actions/setup-gradle@v4
