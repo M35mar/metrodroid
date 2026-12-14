@@ -652,6 +652,12 @@ android {
             shrinkResources true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'),
                     'proguard.cfg'
+            // Fork note: upstream signs release builds outside this repo, so a
+            // plain assembleRelease here produces an unsigned APK that Android
+            // refuses to install. Sign with the debug key instead; in CI the
+            // keystore is seeded from the ANDROID_DEBUG_KEYSTORE_B64 secret so
+            // the signing identity is stable across releases.
+            signingConfig signingConfigs.getByName("debug")
         }
     }
 

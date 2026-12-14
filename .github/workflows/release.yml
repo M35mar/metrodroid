@@ -16,6 +16,19 @@ jobs:
       uses: actions/checkout@v4
       with:
         submodules: recursive # Metrodroid richiede i sottomoduli per compilare
+        fetch-depth: 0 # serve a git rev-list --count per il versionCode (shallow darebbe 1)
+
+    - name: Cache debug keystore
+      uses: actions/cache@v4
+      with:
+        path: ~/.android/debug.keystore
+        key: android-debug-keystore-v1
+
+    - name: Ripristina keystore di firma dai secrets
+      if: ${{ secrets.ANDROID_DEBUG_KEYSTORE_B64 != '' }}
+      run: |
+        mkdir -p $HOME/.android
+        printf '%s' "${{ secrets.ANDROID_DEBUG_KEYSTORE_B64 }}" | base64 -d > $HOME/.android/debug.keystore
 
     - name: Configura Java
       uses: actions/setup-java@v4
@@ -27,7 +40,7 @@ jobs:
       uses: gradle/actions/setup-gradle@v4
 
     - name: Compila il progetto (Build)
-      run: ./gradlew assembleRelease --stacktrace
+      run: ./gradlew assembleRelease bundleRelease --stacktrace
 
     - name: Crea la Release su GitHub
       uses: softprops/action-gh-release@v2
