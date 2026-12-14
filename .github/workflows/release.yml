@@ -25,10 +25,13 @@ jobs:
         key: android-debug-keystore-v1
 
     - name: Ripristina keystore di firma dai secrets
-      if: ${{ secrets.ANDROID_DEBUG_KEYSTORE_B64 != '' }}
+      env:
+        ANDROID_DEBUG_KEYSTORE_B64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_B64 }}
       run: |
-        mkdir -p $HOME/.android
-        printf '%s' "${{ secrets.ANDROID_DEBUG_KEYSTORE_B64 }}" | base64 -d > $HOME/.android/debug.keystore
+        if [ -n "$ANDROID_DEBUG_KEYSTORE_B64" ]; then
+          mkdir -p $HOME/.android
+          printf '%s' "$ANDROID_DEBUG_KEYSTORE_B64" | base64 -d > $HOME/.android/debug.keystore
+        fi
 
     - name: Configura Java
       uses: actions/setup-java@v4
